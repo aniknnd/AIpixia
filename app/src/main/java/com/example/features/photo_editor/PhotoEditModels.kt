@@ -38,6 +38,31 @@ enum class TextAlignOption(val label: String) {
     RIGHT("Right")
 }
 
+/**
+ * Normalized crop selection (0f..1f) relative to the rotated/flipped image.
+ * This is what makes a "select an area and cut it" crop possible.
+ */
+data class CropRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+
+    val isFull: Boolean
+        get() = left <= 0.001f && top <= 0.001f && right >= 0.999f && bottom >= 0.999f
+
+    val isValid: Boolean
+        get() = width >= 0.02f && height >= 0.02f &&
+            left >= 0f && top >= 0f && right <= 1f && bottom <= 1f
+
+    companion object {
+        val FULL = CropRect(0f, 0f, 1f, 1f)
+    }
+}
+
 data class TextOverlayItem(
     val id: Long = System.nanoTime(),
     val text: String,
@@ -82,6 +107,7 @@ data class PhotoEditState(
     val flipHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
     val cropAspect: CropAspect = CropAspect.ORIGINAL,
+    val cropRect: CropRect? = null,
     val filter: FilterPreset = FilterPreset.ORIGINAL,
     val adjustments: AdjustmentValues = AdjustmentValues(),
     val textOverlays: List<TextOverlayItem> = emptyList(),
@@ -92,6 +118,7 @@ data class PhotoEditState(
             flipHorizontal ||
             flipVertical ||
             cropAspect != CropAspect.ORIGINAL ||
+            cropRect != null ||
             filter != FilterPreset.ORIGINAL ||
             !adjustments.isDefault ||
             textOverlays.isNotEmpty() ||

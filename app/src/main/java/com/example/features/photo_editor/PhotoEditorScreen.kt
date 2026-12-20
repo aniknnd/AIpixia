@@ -2,6 +2,7 @@ package com.example.features.photo_editor
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -74,8 +75,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -93,6 +97,9 @@ import com.example.ui.theme.ObsidianSurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 @Composable
 fun PhotoEditorScreen(
@@ -106,6 +113,7 @@ fun PhotoEditorScreen(
 
     var basePreviewBitmap by remember(sourceUri) { mutableStateOf<Bitmap?>(null) }
     var renderedPreview by remember(sourceUri) { mutableStateOf<Bitmap?>(null) }
+    var cropBasePreview by remember(sourceUri) { mutableStateOf<Bitmap?>(null) }
     var isLoadingImage by remember { mutableStateOf(true) }
     var isExporting by remember { mutableStateOf(false) }
 
@@ -134,6 +142,12 @@ fun PhotoEditorScreen(
     var textAlign by remember { mutableStateOf(TextAlignOption.CENTER) }
     var editingTextId by remember { mutableStateOf<Long?>(null) }
 
+    // Interactive crop state
+    val cropDraftState = remember(sourceUri) { mutableStateOf<CropRect?>(null) }
+    var cropDraft by cropDraftState
+    var cropAspectDraft by remember(sourceUri) { mutableStateOf(CropAspect.ORIGINAL) }
+    var cropDrag by remember { mutableStateOf<CropDrag?>(null) }
+
     // Save dialogs
     var showSaveOptions by remember { mutableStateOf(false) }
     var showReplaceConfirm by remember { mutableStateOf(false) }
@@ -156,6 +170,19 @@ fun PhotoEditorScreen(
             PhotoProcessor.renderEditedBitmap(base, editState)
         }
         renderedPreview = next
+        // While cropping we must show the whole photo, not the already-cropped result.
+        cropBasePreview = if (editState.cropRect != null) {
+            withContext(Dispatchers.Default) {
+                PhotoProcessor.renderEditedBitmap(base, editState.copy(cropRect = null))
+            }
+        } else next
+    }
+
+    LaunchedEffect(activeTab, editState.cropRect, editState.cropAspect) {
+        if (activeTab == EditorToolTab.CROP) {
+            cropDraftState.value = editState.cropRect ?: CropRect.FULL
+            cropAspectDraft = editState.cropAspect
+        }
     }
 
     fun exportImage(replaceOriginal: Boolean) {
@@ -277,14 +304,79 @@ fun PhotoEditorScreen(
         // Main preview canvas
     var textDragStartState by remember { mutableStateOf<PhotoEditState?>(null) }
 
+    val displayedBitmap = when {
+        activeTab == EditorToolTab.CROP -> cropBasePreview ?: renderedPreview ?: basePreviewBitmap
+        showOriginal -> basePreviewBitmap
+        else -> renderedPreview ?: basePreviewBitmap
+    }
+
     Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp)
                 .onSizeChanged { previewCanvasSize = it }
-                .pointerInput(activeTab, brushColor, brushSizeFraction, isEraser, editState) {
-                    if (activeTab == EditorToolTab.DRAW) {
+                .pointerInput(activeTab, brushColor, brushSizeFraction, isEraser, editState, displayedBitmap) {
+                    if (activeTab == EditorToolTab.CROP) {
+                        val image = displayedBitmap
+                        val vp = if (image != null) computeCropViewport(previewCanvasSize, image.width, image.height) else null
+                        if (vp != null && image != null) {
+                            val normRatio = when (val r = cropAspectDraft.ratio) {
+                                null, -1f -> null
+                                else -> r / (image.width.toFloat() / image.height.toFloat())
+                            }
+                            val handleRadius = 24.dp.toPx()
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    val np = screenToCropNorm(start, vp)
+                                    val current = cropDraftState.value ?: CropRect.FULL
+                                    val mode = hitTestCropHandle(
+                                        start, current, vp, handleRadius,
+                                        allowEdges = cropAspectDraft == CropAspect.FREE,
+                                    )
+                                    val anchor = when (mode) {
+                                        CropDragMode.MOVE, CropDragMode.EDGE_LEFT, CropDragMode.EDGE_TOP,
+                                        CropDragMode.EDGE_RIGHT, CropDragMode.EDGE_BOTTOM -> Offset.Zero
+                                        CropDragMode.CORNER_TL -> Offset(current.right, current.bottom)
+                                        CropDragMode.CORNER_TR -> Offset(current.left, current.bottom)
+                                        CropDragMode.CORNER_BL -> Offset(current.right, current.top)
+                                        CropDragMode.CORNER_BR, CropDragMode.NEW -> np
+                                    }
+                                    cropDrag = CropDrag(mode, start, anchor, current)
+                                    if (mode == CropDragMode.NEW) {
+                                        cropDraftState.value = CropRect(np.x, np.y, np.x, np.y)
+                                    }
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val drag = cropDrag
+                                    if (drag != null) {
+                                        val np = screenToCropNorm(change.position, vp)
+                                        cropDraftState.value = when (drag.mode) {
+                                            CropDragMode.MOVE -> moveCropRect(
+                                                drag.startRect,
+                                                (change.position.x - drag.startPoint.x) / vp.width,
+                                                (change.position.y - drag.startPoint.y) / vp.height,
+                                            )
+                                            CropDragMode.NEW -> resizeCropRect(
+                                                drag.normalizedAnchor, np, normRatio
+                                            )
+                                            CropDragMode.CORNER_TL, CropDragMode.CORNER_TR,
+                                            CropDragMode.CORNER_BL, CropDragMode.CORNER_BR -> resizeCropRect(
+                                                drag.normalizedAnchor, np, normRatio
+                                            )
+                                            CropDragMode.EDGE_LEFT, CropDragMode.EDGE_TOP,
+                                            CropDragMode.EDGE_RIGHT, CropDragMode.EDGE_BOTTOM -> resizeCropEdge(
+                                                drag.mode, drag.startRect, np
+                                            )
+                                        }
+                                    }
+                                },
+                                onDragEnd = { cropDrag = null },
+                                onDragCancel = { cropDrag = null },
+                            )
+                        }
+                    } else if (activeTab == EditorToolTab.DRAW) {
                         detectDragGestures(
                             onDragStart = { pos ->
                                 if (size.width > 0 && size.height > 0) {
@@ -359,18 +451,62 @@ fun PhotoEditorScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            val bitmapToShow = if (showOriginal) basePreviewBitmap else (renderedPreview ?: basePreviewBitmap)
             if (isLoadingImage) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            } else if (bitmapToShow != null) {
+            } else if (displayedBitmap != null) {
                 Image(
-                    bitmap = bitmapToShow.asImageBitmap(),
+                    bitmap = displayedBitmap.asImageBitmap(),
                     contentDescription = "Photo preview",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Text("Unable to load image", color = Color.White.copy(alpha = 0.7f))
+            }
+
+            // Interactive crop selection overlay
+            if (activeTab == EditorToolTab.CROP && cropDraft != null && displayedBitmap != null && !isLoadingImage) {
+                val vp = computeCropViewport(previewCanvasSize, displayedBitmap.width, displayedBitmap.height)
+                if (vp != null) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val cr = cropDraft ?: return@Canvas
+                        val l = vp.left + cr.left * vp.width
+                        val t = vp.top + cr.top * vp.height
+                        val r = vp.left + cr.right * vp.width
+                        val b = vp.top + cr.bottom * vp.height
+                        val dim = Color(0x99000000)
+
+                        drawRect(dim, topLeft = Offset(0f, 0f), size = Size(size.width, max(0f, t)))
+                        drawRect(dim, topLeft = Offset(0f, b), size = Size(size.width, max(0f, size.height - b)))
+                        drawRect(dim, topLeft = Offset(0f, t), size = Size(max(0f, l), max(0f, b - t)))
+                        drawRect(dim, topLeft = Offset(r, t), size = Size(max(0f, size.width - r), max(0f, b - t)))
+
+                        drawRect(
+                            color = Color.White,
+                            topLeft = Offset(l, t),
+                            size = Size(max(0f, r - l), max(0f, b - t)),
+                            style = Stroke(width = 1.5.dp.toPx()),
+                        )
+
+                        val grid = Color.White.copy(alpha = 0.45f)
+                        for (i in 1..2) {
+                            val gx = l + (r - l) * i / 3f
+                            val gy = t + (b - t) * i / 3f
+                            drawLine(grid, Offset(gx, t), Offset(gx, b), 1.dp.toPx())
+                            drawLine(grid, Offset(l, gy), Offset(r, gy), 1.dp.toPx())
+                        }
+
+                        val hs = 7.dp.toPx()
+                        listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)).forEach { h ->
+                            drawRect(Color.White, Offset(h.x - hs, h.y - hs), Size(hs * 2f, hs * 2f))
+                            drawRect(
+                                Color(0xFF7C8CFF),
+                                Offset(h.x - hs / 2f, h.y - hs / 2f),
+                                Size(hs, hs),
+                            )
+                        }
+                    }
+                }
             }
 
             // Live brush stroke preview while dragging
@@ -425,8 +561,49 @@ fun PhotoEditorScreen(
             ) {
                 when (activeTab) {
                     EditorToolTab.CROP -> CropToolPanel(
-                        state = editState,
-                        onUpdate = { pushState(it) }
+                        cropAspect = cropAspectDraft,
+                        hasSelection = cropDraft?.isValid == true,
+                        onRotate = {
+                            cropDraftState.value = CropRect.FULL
+                            pushState(editState.copy(rotationDegrees = (editState.rotationDegrees + 90) % 360))
+                        },
+                        onFlipHorizontal = {
+                            cropDraftState.value = CropRect.FULL
+                            pushState(editState.copy(flipHorizontal = !editState.flipHorizontal))
+                        },
+                        onFlipVertical = {
+                            cropDraftState.value = CropRect.FULL
+                            pushState(editState.copy(flipVertical = !editState.flipVertical))
+                        },
+                        onAspectChange = { aspect ->
+                            cropAspectDraft = aspect
+                            val img = cropBasePreview ?: basePreviewBitmap
+                            if (img != null) {
+                                cropDraftState.value = fitCropToAspect(
+                                    cropDraft ?: CropRect.FULL,
+                                    aspect,
+                                    img.width.toFloat() / img.height.toFloat(),
+                                )
+                            }
+                        },
+                        onApply = {
+                            val rect = cropDraft
+                            if (rect != null && rect.isValid) {
+                                pushState(
+                                    editState.copy(
+                                        cropRect = if (rect.isFull) null else rect,
+                                        cropAspect = cropAspectDraft,
+                                    )
+                                )
+                            }
+                        },
+                        onReset = {
+                            cropAspectDraft = CropAspect.ORIGINAL
+                            cropDraftState.value = CropRect.FULL
+                            if (editState.cropRect != null || editState.cropAspect != CropAspect.ORIGINAL) {
+                                pushState(editState.copy(cropRect = null, cropAspect = CropAspect.ORIGINAL))
+                            }
+                        },
                     )
                     EditorToolTab.ADJUST -> AdjustToolPanel(
                         adjustments = editState.adjustments,
@@ -700,8 +877,14 @@ fun PhotoEditorScreen(
 
 @Composable
 private fun CropToolPanel(
-    state: PhotoEditState,
-    onUpdate: (PhotoEditState) -> Unit,
+    cropAspect: CropAspect,
+    hasSelection: Boolean,
+    onRotate: () -> Unit,
+    onFlipHorizontal: () -> Unit,
+    onFlipVertical: () -> Unit,
+    onAspectChange: (CropAspect) -> Unit,
+    onApply: () -> Unit,
+    onReset: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -709,41 +892,53 @@ private fun CropToolPanel(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        Text(
+            "Drag inside to move • drag a corner to resize • drag outside to start a new area",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = 0.72f),
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedButton(
-                onClick = { onUpdate(state.copy(rotationDegrees = (state.rotationDegrees + 90) % 360)) },
-                modifier = Modifier.weight(1f)
-            ) {
+            OutlinedButton(onClick = onRotate, modifier = Modifier.weight(1f)) {
                 Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Rotate")
             }
-            OutlinedButton(
-                onClick = { onUpdate(state.copy(flipHorizontal = !state.flipHorizontal)) },
-                modifier = Modifier.weight(1f)
-            ) {
+            OutlinedButton(onClick = onFlipHorizontal, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Filled.Flip, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Flip H")
             }
-            OutlinedButton(
-                onClick = { onUpdate(state.copy(flipVertical = !state.flipVertical)) },
-                modifier = Modifier.weight(1f)
-            ) {
+            OutlinedButton(onClick = onFlipVertical, modifier = Modifier.weight(1f)) {
                 Text("Flip V")
             }
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(CropAspect.entries) { aspect ->
                 FilterChip(
-                    selected = state.cropAspect == aspect,
-                    onClick = { onUpdate(state.copy(cropAspect = aspect)) },
+                    selected = cropAspect == aspect,
+                    onClick = { onAspectChange(aspect) },
                     label = { Text(aspect.label) }
                 )
             }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onApply,
+                enabled = hasSelection,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Filled.Crop, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Apply Crop")
+            }
+            TextButton(onClick = onReset) { Text("Reset") }
         }
     }
 }
@@ -991,4 +1186,156 @@ private fun DrawToolPanel(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Crop interaction helpers
+// ---------------------------------------------------------------------------
+
+private enum class CropDragMode {
+    MOVE, NEW,
+    CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR,
+    EDGE_LEFT, EDGE_TOP, EDGE_RIGHT, EDGE_BOTTOM,
+}
+
+private data class CropDrag(
+    val mode: CropDragMode,
+    val startPoint: Offset,
+    val normalizedAnchor: Offset,
+    val startRect: CropRect,
+)
+
+private data class CropViewport(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+)
+
+/** Where the image is actually drawn inside the preview box (ContentScale.Fit). */
+private fun computeCropViewport(canvas: IntSize, imageWidth: Int, imageHeight: Int): CropViewport? {
+    if (canvas.width <= 0 || canvas.height <= 0 || imageWidth <= 0 || imageHeight <= 0) return null
+    val scale = min(canvas.width.toFloat() / imageWidth, canvas.height.toFloat() / imageHeight)
+    val w = imageWidth * scale
+    val h = imageHeight * scale
+    return CropViewport((canvas.width - w) / 2f, (canvas.height - h) / 2f, w, h)
+}
+
+private fun screenToCropNorm(point: Offset, vp: CropViewport): Offset = Offset(
+    ((point.x - vp.left) / vp.width).coerceIn(0f, 1f),
+    ((point.y - vp.top) / vp.height).coerceIn(0f, 1f),
+)
+
+private fun hitTestCropHandle(
+    point: Offset,
+    rect: CropRect,
+    vp: CropViewport,
+    radius: Float,
+    allowEdges: Boolean,
+): CropDragMode {
+    fun sx(n: Float) = vp.left + n * vp.width
+    fun sy(n: Float) = vp.top + n * vp.height
+
+    val corners = arrayOf(
+        CropDragMode.CORNER_TL to Offset(sx(rect.left), sy(rect.top)),
+        CropDragMode.CORNER_TR to Offset(sx(rect.right), sy(rect.top)),
+        CropDragMode.CORNER_BL to Offset(sx(rect.left), sy(rect.bottom)),
+        CropDragMode.CORNER_BR to Offset(sx(rect.right), sy(rect.bottom)),
+    )
+    for ((mode, pos) in corners) {
+        if ((point - pos).getDistance() <= radius) return mode
+    }
+    if (allowEdges) {
+        if (abs(point.x - sx(rect.left)) <= radius && point.y in sy(rect.top)..sy(rect.bottom)) {
+            return CropDragMode.EDGE_LEFT
+        }
+        if (abs(point.x - sx(rect.right)) <= radius && point.y in sy(rect.top)..sy(rect.bottom)) {
+            return CropDragMode.EDGE_RIGHT
+        }
+        if (abs(point.y - sy(rect.top)) <= radius && point.x in sx(rect.left)..sx(rect.right)) {
+            return CropDragMode.EDGE_TOP
+        }
+        if (abs(point.y - sy(rect.bottom)) <= radius && point.x in sx(rect.left)..sx(rect.right)) {
+            return CropDragMode.EDGE_BOTTOM
+        }
+    }
+    if (point.x in sx(rect.left)..sx(rect.right) && point.y in sy(rect.top)..sy(rect.bottom)) {
+        return CropDragMode.MOVE
+    }
+    return CropDragMode.NEW
+}
+
+private fun moveCropRect(rect: CropRect, dx: Float, dy: Float): CropRect {
+    val w = rect.width
+    val h = rect.height
+    val left = (rect.left + dx).coerceIn(0f, max(0f, 1f - w))
+    val top = (rect.top + dy).coerceIn(0f, max(0f, 1f - h))
+    return CropRect(left, top, left + w, top + h)
+}
+
+/** Resizes from a fixed anchor (the opposite corner) towards the pointer. */
+private fun resizeCropRect(anchor: Offset, pointer: Offset, normRatio: Float?): CropRect {
+    val ax = anchor.x.coerceIn(0f, 1f)
+    val ay = anchor.y.coerceIn(0f, 1f)
+    val px = pointer.x.coerceIn(0f, 1f)
+    val py = pointer.y.coerceIn(0f, 1f)
+
+    var w = abs(px - ax).coerceAtLeast(0.02f)
+    var h = abs(py - ay).coerceAtLeast(0.02f)
+
+    if (normRatio != null && normRatio > 0f) {
+        // Keep the selected aspect ratio while never leaving the image bounds.
+        if (w / h < normRatio) w = h * normRatio else h = w / normRatio
+        val maxW = if (px >= ax) 1f - ax else ax
+        val maxH = if (py >= ay) 1f - ay else ay
+        val k = minOf(1f, maxW / w, maxH / h)
+        w *= k
+        h *= k
+    } else {
+        w = min(w, if (px >= ax) 1f - ax else ax).coerceAtLeast(0.02f)
+        h = min(h, if (py >= ay) 1f - ay else ay).coerceAtLeast(0.02f)
+    }
+
+    val sx = if (px >= ax) 1f else -1f
+    val sy = if (py >= ay) 1f else -1f
+    val rightX = (ax + sx * w).coerceIn(0f, 1f)
+    val bottomY = (ay + sy * h).coerceIn(0f, 1f)
+    return CropRect(
+        left = min(ax, rightX),
+        top = min(ay, bottomY),
+        right = max(ax, rightX),
+        bottom = max(ay, bottomY),
+    )
+}
+
+private fun resizeCropEdge(mode: CropDragMode, start: CropRect, pointer: Offset): CropRect = when (mode) {
+    CropDragMode.EDGE_LEFT -> start.copy(left = pointer.x.coerceIn(0f, start.right - 0.02f))
+    CropDragMode.EDGE_RIGHT -> start.copy(right = pointer.x.coerceIn(start.left + 0.02f, 1f))
+    CropDragMode.EDGE_TOP -> start.copy(top = pointer.y.coerceIn(0f, start.bottom - 0.02f))
+    CropDragMode.EDGE_BOTTOM -> start.copy(bottom = pointer.y.coerceIn(start.top + 0.02f, 1f))
+    else -> start
+}
+
+private fun fitCropToAspect(rect: CropRect, aspect: CropAspect, imageAspect: Float): CropRect {
+    if (aspect == CropAspect.ORIGINAL) return CropRect.FULL
+    val r = aspect.ratio ?: return rect // FREE keeps the current selection
+    if (r <= 0f) return rect
+
+    val normRatio = r / imageAspect
+    var w = rect.width
+    var h = rect.height
+    if (w / h < normRatio) w = h * normRatio else h = w / normRatio
+    if (w > 1f) {
+        w = 1f
+        h = w / normRatio
+    }
+    if (h > 1f) {
+        h = 1f
+        w = h * normRatio
+    }
+    val cx = (rect.left + rect.right) / 2f
+    val cy = (rect.top + rect.bottom) / 2f
+    val left = (cx - w / 2f).coerceIn(0f, 1f - w)
+    val top = (cy - h / 2f).coerceIn(0f, 1f - h)
+    return CropRect(left, top, left + w, top + h)
 }

@@ -238,8 +238,8 @@ object PhotoProcessor {
         }
         val oriented = Bitmap.createBitmap(source, 0, 0, source.width, source.height, transform, true)
 
-        // Step 2: Aspect crop centered
-        val cropped = applyAspectCrop(oriented, state.cropAspect)
+        // Step 2: Crop to the area the user selected (or leave untouched)
+        val cropped = applyCropRect(oriented, state.cropRect)
         if (cropped !== oriented && oriented !== source) oriented.recycle()
 
         // Step 3: Filter + Color adjustments (deterministic 4x5 ColorMatrix applied directly)
@@ -354,22 +354,17 @@ object PhotoProcessor {
         return finalBitmap
     }
 
-    private fun applyAspectCrop(bitmap: Bitmap, aspect: CropAspect): Bitmap {
-        val ratio = aspect.ratio
-        if (ratio == null || ratio <= 0f) return bitmap
+    /** Crops the oriented bitmap to a normalized user-selected rectangle. */
+    private fun applyCropRect(bitmap: Bitmap, rect: CropRect?): Bitmap {
+        if (rect == null || rect.isFull) return bitmap
         val w = bitmap.width
         val h = bitmap.height
-        val current = w.toFloat() / h.toFloat()
-        if (abs(current - ratio) < 0.01f) return bitmap
-        return if (current > ratio) {
-            val targetW = (h * ratio).roundToInt().coerceIn(1, w)
-            val startX = (w - targetW) / 2
-            Bitmap.createBitmap(bitmap, startX, 0, targetW, h)
-        } else {
-            val targetH = (w / ratio).roundToInt().coerceIn(1, h)
-            val startY = (h - targetH) / 2
-            Bitmap.createBitmap(bitmap, 0, startY, w, targetH)
-        }
+        val x = (rect.left * w).roundToInt().coerceIn(0, w - 1)
+        val y = (rect.top * h).roundToInt().coerceIn(0, h - 1)
+        val cropW = (rect.right * w).roundToInt().coerceIn(x + 1, w) - x
+        val cropH = (rect.bottom * h).roundToInt().coerceIn(y + 1, h) - y
+        if (x == 0 && y == 0 && cropW == w && cropH == h) return bitmap
+        return Bitmap.createBitmap(bitmap, x, y, cropW, cropH)
     }
 
     private fun applyColorMatrixInPlace(bitmap: Bitmap, matrix: ColorMatrix) {
