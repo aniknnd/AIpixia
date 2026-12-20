@@ -185,13 +185,26 @@ fun PhotoEditorScreen(
         }
     }
 
+    /**
+     * A pending crop selection must never be silently dropped when the user taps Save.
+     * If they selected an area but did not press "Apply Crop", apply it now.
+     */
+    fun effectiveStateForExport(): PhotoEditState {
+        val draft = cropDraftState.value
+        return if (draft != null && draft.isValid && !draft.isFull && draft != editState.cropRect) {
+            editState.copy(cropRect = draft, cropAspect = cropAspectDraft)
+        } else editState
+    }
+
     fun exportImage(replaceOriginal: Boolean) {
+        val exportState = effectiveStateForExport()
+        if (exportState !== editState) editState = exportState
         scope.launch {
             isExporting = true
             val result = withContext(Dispatchers.IO) {
                 val fullRes = PhotoProcessor.decodeOrientedBitmap(context, sourceUri, maxDimension = 4096)
                     ?: return@withContext Result.failure<String>(IllegalStateException("Could not decode full-resolution image."))
-                val processed = PhotoProcessor.renderEditedBitmap(fullRes, editState)
+                val processed = PhotoProcessor.renderEditedBitmap(fullRes, exportState)
                 val outResult = if (replaceOriginal) {
                     mediaRepo.overwriteImage(sourceUri) { stream ->
                         PhotoProcessor.compressBitmap(processed, stream, quality = 94)
@@ -595,6 +608,9 @@ fun PhotoEditorScreen(
                                         cropAspect = cropAspectDraft,
                                     )
                                 )
+                                viewModel.showMessage("Crop applied")
+                            } else {
+                                viewModel.showMessage("Select an area first, then apply")
                             }
                         },
                         onReset = {
