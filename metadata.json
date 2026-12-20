@@ -1,0 +1,6 @@
+{
+  "name": "Alpixia Photo Galary",
+  "description": "Offline-first Android gallery with album management, photo and video editing, private vault, duplicate finder, and storage analyzer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
